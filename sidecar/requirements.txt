@@ -1,6 +1,8 @@
 yt-dlp>=2025.1.15
 requests>=2.31.0
-curl-cffi>=0.7.0
+# yt-dlp impersonation handler only supports curl_cffi 0.5.10 / 0.10.x-0.16.x.
+# 0.17+ is rejected at import time, which silently kills TikTok extraction.
+curl-cffi>=0.10,<0.17
 streamlink>=8.0.0
 fastapi
 uvicorn
