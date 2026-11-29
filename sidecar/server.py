@@ -57,6 +57,23 @@ class StopRequest(BaseModel):
     url: str
 
 
+def _impersonate_target():
+    """Chrome TLS fingerprint for yt-dlp.
+
+    TikTok (and increasingly other platforms) rejects plain urllib3/requests
+    traffic from datacenter IPs with 403, so extraction needs a real browser
+    fingerprint. Only available when a yt-dlp-supported curl_cffi is
+    installed; requirements.txt pins the supported range.
+    """
+    try:
+        from yt_dlp.networking import _curlcffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        return ImpersonateTarget("chrome")
+    except Exception:
+        return None
+
+
 def _kind_and_mime(path: Path) -> Optional[tuple[str, str]]:
     ext = path.suffix.lower()
     if ext in (".mp4", ".mov"):
@@ -104,7 +121,12 @@ def _authorize(authorization: str) -> None:
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "service": "savelink-ytdlp", "version": yt_dlp.version.__version__}
+    return {
+        "ok": True,
+        "service": "savelink-ytdlp",
+        "version": yt_dlp.version.__version__,
+        "impersonate": _impersonate_target() is not None,
+    }
 
 
 @app.post("/record/start")
@@ -177,12 +199,28 @@ def resolve(request: ResolveRequest, authorization: str = Header(default="")) ->
     if proxy:
         options["proxy"] = proxy
 
+    target = _impersonate_target()
+    if target is not None:
+        options["impersonate"] = target
+
+    def _extract(opts: dict):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(request.url, download=True)
+
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(request.url, download=True)
+        info = _extract(options)
     except Exception as error:  # yt-dlp raises many exception types
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(status_code=422, detail=str(error)[:500]) from error
+        if "impersonate" not in options:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error)[:500]) from error
+        # Impersonation itself failed (e.g. handler unavailable on this
+        # build): retry once the old way before giving up.
+        options.pop("impersonate")
+        try:
+            info = _extract(options)
+        except Exception as retry_error:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(retry_error)[:500]) from retry_error
 
     items = []
     for path in sorted(job_dir.iterdir()):
