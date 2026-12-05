@@ -2,7 +2,9 @@ import { Hono } from 'hono'
 import { apiRoute } from './routes/api'
 import { archivePageRoute } from './routes/archive-page'
 import { fileRoute } from './routes/file'
-import { telegramWebhook } from './telegram/webhook'
+import { resumeStalledHighlightJobs, runHighlightsStep, telegramWebhook } from './telegram/webhook'
+import { TelegramApi } from './telegram/api'
+import { watchAuthOk } from './routes/api'
 import { getStore } from './store'
 import { runWatchCycle } from './watch'
 import { isPaused, isRecorderPaused } from './pause'
@@ -15,6 +17,21 @@ app.route('/api', fileRoute)
 app.route('/archive', archivePageRoute)
 
 app.post('/telegram/webhook/:secret', telegramWebhook)
+// Internal: continues the "all highlights" chain in a fresh invocation.
+app.post('/api/hl-resume', async (c) => {
+  if (!watchAuthOk(c)) return c.json({ ok: false, error: 'unauthorized' }, 401)
+  const body = (await c.req.json().catch(() => ({}))) as { key?: string }
+  const key = String(body.key || '')
+  if (!/^[A-Za-z0-9_-]{4,40}$/.test(key)) return c.json({ ok: false, error: 'bad_key' }, 400)
+  const origin = new URL(c.req.url).origin
+  c.executionCtx.waitUntil(
+    runHighlightsStep(new TelegramApi(c.env.BOT_TOKEN ?? ''), c.env, getStore(c.env), origin, key).catch((error) =>
+      console.error('hl-resume error', error),
+    ),
+  )
+  return c.json({ ok: true }, 202)
+})
+
 app.get('/telegram/webhook/:secret', (c) => c.text('ok'))
 
 app.get('/', (c) =>
@@ -38,5 +55,6 @@ export default {
     if ((await isPaused(env)) || (await isRecorderPaused(env))) return
     const store = getStore(env)
     ctx.waitUntil(runWatchCycle(env, store))
+    ctx.waitUntil(resumeStalledHighlightJobs(env, store).catch(() => undefined))
   },
 }
