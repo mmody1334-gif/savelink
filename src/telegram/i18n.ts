@@ -99,6 +99,14 @@ const strings = {
     ar: '📥 منشورات الحساب ({n})',
     en: '📥 Profile posts ({n})',
   },
+  photosBatchDone: {
+    ar: '✅ الدفعة {no} من {count} (الصور {range}) وصلت: {n} صورة.',
+    en: '✅ Batch {no} of {count} (photos {range}) delivered: {n} photos.',
+  },
+  photosBatchFailed: {
+    ar: '❌ فشلت الدفعة {no} (الصور {range}). اضغط نفس الزر لإعادتها فقط.\n<code>{reason}</code>',
+    en: '❌ Batch {no} (photos {range}) failed. Tap the same button to retry only that batch.\n<code>{reason}</code>',
+  },
   profileNoPhotos: {
     ar: '📥 لا توجد منشورات ظاهرة لهذا الحساب.\nيمكنك تنزيل صورة الحساب من الزر أعلاه.',
     en: '📥 No posts are visible for this account.\nYou can still download the profile picture above.',
@@ -206,6 +214,30 @@ const strings = {
   highlightsHeader: {
     ar: '✨ هايلايتس @{user} ({n})\nاختر واحداً:',
     en: '✨ @{user} highlights ({n})\nPick one:',
+  },
+  highlightsAllBtn: {
+    ar: '⬇️ كل الهايلايتس ({n})',
+    en: '⬇️ All highlights ({n})',
+  },
+  highlightsAllProgress: {
+    ar: '⏳ هايلايتس: {done} من {total} (آخر واحد: «{title}»)…',
+    en: '⏳ Highlights: {done} of {total} (last: “{title}”)…',
+  },
+  highlightsAllDone: {
+    ar: '✅ انتهت كل الهايلايتس: {done} من {total} نجحت، {sent} عنصر.',
+    en: '✅ All highlights finished: {done} of {total} succeeded, {sent} items.',
+  },
+  highlightsAllPartial: {
+    ar: '⏸ تم {done} من {total} هايلايت ({sent} عنصر). اضغط «كمّل» للباقي.',
+    en: '⏸ {done} of {total} highlights done ({sent} items). Tap Continue for the rest.',
+  },
+  highlightsAllFailedHdr: {
+    ar: '❌ هايلايتس فشلت:',
+    en: '❌ Failed highlights:',
+  },
+  highlightsAllContinueBtn: {
+    ar: '▶️ كمّل من الهايلايت {n}',
+    en: '▶️ Continue from highlight {n}',
   },
   highlightsSent: {
     ar: '✅ أُرسل {n} عنصر من «{title}».',
