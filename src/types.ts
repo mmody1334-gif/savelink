@@ -68,6 +68,7 @@ export interface Env {
   MAX_UPLOAD_MB?: string
   MAX_PROXY_MB?: string
   PROFILE_MAX_ITEMS?: string
+  PROFILE_BATCH_SIZE?: string
   RATE_LIMIT_PER_MIN?: string
   YTDLP_ENDPOINT?: string
   IG_ENDPOINT?: string
