@@ -1,5 +1,5 @@
 import type { Context } from 'hono'
-import { maxUploadBytes, profileMaxItems, publicBase, rateLimitPerMin } from '../config'
+import { maxUploadBytes, profileBatchSize, profileMaxItems, publicBase, rateLimitPerMin } from '../config'
 import {
   clearArchiveEntries,
   deleteArchiveEntry,
@@ -161,6 +161,8 @@ interface StoredMedia {
   }
   /** highlight tray cached so each button can resolve its reel id */
   highlights?: InstagramHighlight[]
+  /** progress of the "all highlights" job so it can resume across invocations */
+  hlAll?: { next: number; sent: number; lastAt: number; failed: Array<{ n: number; title: string; reason: string }> }
 }
 
 interface StoredCoomerPage {
@@ -4468,14 +4470,175 @@ async function showStories(
   }
 }
 
-function highlightsKeyboard(highlights: InstagramHighlight[], key: string): InlineKeyboard {
-  return {
-    inline_keyboard: highlights.slice(0, 25).map((highlight, index) => [
-      {
-        text: cleanButtonText(`${highlight.title}${highlight.count ? ` (${highlight.count})` : ''}`, 40),
-        callback_data: `H|${key}|${index}`,
+function highlightsKeyboard(highlights: InstagramHighlight[], key: string, lang: Lang = 'ar'): InlineKeyboard {
+  const rows: InlineButton[][] = highlights.slice(0, 25).map((highlight, index) => [
+    {
+      text: cleanButtonText(`${highlight.title}${highlight.count ? ` (${highlight.count})` : ''}`, 40),
+      callback_data: `H|${key}|${index}`,
+    },
+  ])
+  // Last button: every highlight in one paced run.
+  if (highlights.length > 1) {
+    rows.push([{ text: t(lang, 'highlightsAllBtn', { n: highlights.length }), callback_data: `HA|${key}|0` }])
+  }
+  return { inline_keyboard: rows }
+}
+
+/** Instagram allows ~12 highlight requests a minute: keep 5.5s between them. */
+const HIGHLIGHT_PACE_MS = 5500
+const HL_INDEX_KEY = 'hlj:index'
+
+interface HighlightJobMeta {
+  chatId: number | string
+  messageId: number
+  lang: Lang
+}
+
+/**
+ * "All highlights" runs as a chain of short invocations, one highlight each
+ * (Cloudflare caps a request at 50 subrequests, and waitUntil lives ~30s).
+ * Each step re-triggers the next through /api/hl-resume (a fresh invocation);
+ * the 5-minute cron resumes any chain that stalled.
+ */
+async function startAllHighlights(
+  tg: TelegramApi,
+  query: any,
+  chatId: number | string,
+  messageId: number,
+  key: string,
+  stored: StoredMedia,
+  lang: Lang,
+  env: Env,
+  store: Store,
+  origin: string,
+): Promise<void> {
+  if (!(stored.highlights ?? []).length) {
+    await answer(tg, query?.id, t(lang, 'expired'), true)
+    return
+  }
+  await answer(tg, query?.id, t(lang, 'highlightsSending'))
+  if (!stored.hlAll || stored.hlAll.next >= (stored.highlights ?? []).length) {
+    stored.hlAll = { next: 0, sent: 0, failed: [], lastAt: 0 }
+  }
+  await store.put(`m:${key}`, JSON.stringify(stored), 21_600)
+  const meta: HighlightJobMeta = { chatId, messageId, lang }
+  await store.put(`hlj:${key}`, JSON.stringify(meta), 21_600)
+  const index: string[] = JSON.parse((await store.get(HL_INDEX_KEY)) || '[]')
+  if (!index.includes(key)) await store.put(HL_INDEX_KEY, JSON.stringify([...index, key].slice(-20)), 21_600)
+  await runHighlightsStep(tg, env, store, origin, key)
+}
+
+/** One link of the chain: exactly one highlight, then hand over to the next invocation. */
+export async function runHighlightsStep(
+  tg: TelegramApi,
+  env: Env,
+  store: Store,
+  origin: string,
+  key: string,
+): Promise<void> {
+  const lockKey = `hlj:lock:${key}`
+  if ((await store.incr(lockKey, 90)) > 1) return
+  try {
+    const [rawStored, rawMeta] = await Promise.all([store.get(`m:${key}`), store.get(`hlj:${key}`)])
+    if (!rawStored || !rawMeta) return
+    const stored: StoredMedia = JSON.parse(rawStored)
+    const meta: HighlightJobMeta = JSON.parse(rawMeta)
+    const job = stored.hlAll
+    const highlights = stored.highlights ?? []
+    if (!job || !highlights.length) return
+    const { chatId, messageId, lang } = meta
+    const total = highlights.length
+    const username = stored.profile?.username ?? ''
+
+    if (job.next < total) {
+      const wait = HIGHLIGHT_PACE_MS - (Date.now() - (job.lastAt || 0))
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, HIGHLIGHT_PACE_MS)))
+      const index = job.next
+      const highlight = highlights[index]
+      job.lastAt = Date.now()
+      try {
+        const page = await fetchHighlightItems(highlight.id, env, username || undefined)
+        const items = page.items.slice(0, REEL_LIMIT)
+        if (!items.length) throw new Error('empty highlight')
+        job.sent += await sendReel(
+          tg,
+          chatId,
+          items,
+          t(lang, 'storiesCaption', { user: username || highlight.title, sent: items.length }),
+          env,
+        )
+      } catch (error) {
+        job.failed.push({ n: index + 1, title: highlight.title, reason: errorMessage(error).slice(0, 120) })
+      }
+      job.next = index + 1
+      await store.put(`m:${key}`, JSON.stringify(stored), 21_600)
+    }
+
+    const finished = job.next >= total
+    const failedLines = job.failed
+      .map((f) => `• #${f.n} «${escapeHtml(f.title)}»: <code>${escapeHtml(f.reason)}</code>`)
+      .join('\n')
+    const failedBlock = failedLines ? `\n\n${t(lang, 'highlightsAllFailedHdr')}\n${failedLines}` : ''
+    if (finished) {
+      const rows = highlightsKeyboard(highlights, key, lang).inline_keyboard
+      stored.hlAll = undefined
+      await store.put(`m:${key}`, JSON.stringify(stored), 3600)
+      await store.delete(`hlj:${key}`)
+      const index: string[] = JSON.parse((await store.get(HL_INDEX_KEY)) || '[]')
+      await store.put(HL_INDEX_KEY, JSON.stringify(index.filter((k) => k !== key)), 21_600)
+      await tg.safeEdit('editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text:
+          t(lang, 'highlightsAllDone', { done: total - job.failed.length, total, sent: job.sent }) + failedBlock,
+        reply_markup: { inline_keyboard: rows },
+        parse_mode: 'HTML',
+      })
+      return
+    }
+
+    await tg.safeEdit('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text:
+        t(lang, 'highlightsAllProgress', {
+          done: job.next,
+          total,
+          title: escapeHtml(highlights[job.next - 1]?.title ?? ''),
+        }) + failedBlock,
+      // manual fallback if the automatic chain ever stalls
+      reply_markup: {
+        inline_keyboard: [[{ text: t(lang, 'highlightsAllContinueBtn', { n: job.next + 1 }), callback_data: `HA|${key}|0` }]],
       },
-    ]),
+      parse_mode: 'HTML',
+    })
+    await store.delete(lockKey)
+    await triggerHighlightsResume(env, origin, key)
+  } finally {
+    await store.delete(lockKey)
+  }
+}
+
+async function triggerHighlightsResume(env: Env, origin: string, key: string): Promise<void> {
+  const secret = (env.WEBHOOK_SECRET || '').trim()
+  if (!secret) return // the 5-minute cron will pick the job up instead
+  try {
+    await fetch(`${origin}/api/hl-resume`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ key }),
+    })
+  } catch {
+    /* cron fallback */
+  }
+}
+
+/** Cron safety net: restart chains that stopped (self-call failed or isolate died). */
+export async function resumeStalledHighlightJobs(env: Env, store: Store): Promise<void> {
+  const keys: string[] = JSON.parse((await store.get(HL_INDEX_KEY)) || '[]')
+  const tg = new TelegramApi(env.BOT_TOKEN ?? '')
+  for (const key of keys.slice(0, 3)) {
+    await runHighlightsStep(tg, env, store, publicBase(env, ''), key)
   }
 }
 
@@ -4512,7 +4675,7 @@ async function showHighlights(
       chat_id: chatId,
       message_id: messageId,
       text: t(lang, 'highlightsHeader', { user: username, n: highlights.length }),
-      reply_markup: highlightsKeyboard(highlights, key),
+      reply_markup: highlightsKeyboard(highlights, key, lang),
       parse_mode: 'HTML',
     })
   } catch (error) {
@@ -4545,7 +4708,7 @@ async function sendHighlight(
   }
 
   await answer(tg, query?.id, t(lang, 'highlightsSending'))
-  const keyboard = highlights.length ? highlightsKeyboard(highlights, key) : undefined
+  const keyboard = highlights.length ? highlightsKeyboard(highlights, key, lang) : undefined
 
   try {
     const page = await fetchHighlightItems(highlight.id, env, stored.profile?.username)
@@ -5559,20 +5722,36 @@ async function handleCallback(
     return
   }
 
+  if (tag === 'HA') {
+    await startAllHighlights(tg, query, chatId, messageId, key, stored, lang, env, store, origin)
+    return
+  }
+
   if (tag === 'H') {
     await sendHighlight(tg, query, chatId, messageId, key, indexRaw, stored, lang, env)
     return
   }
 
   if (tag === 'a') {
-    const media = (stored.album?.length ? stored.album : stored.items.slice(1)).slice(
+    const allMedia = (stored.album?.length ? stored.album : stored.items.slice(1)).slice(
       0,
       profileMaxItems(env),
     )
+    // Cloudflare caps subrequests per invocation (each photo is one download),
+    // so the posts go out in numbered batches, one button per batch. Each
+    // batch is independent: a failure names the batch and only it is retried.
+    const batchSize = profileBatchSize(env)
+    const batchCount = Math.max(1, Math.ceil(allMedia.length / batchSize))
+    const parsedBatch = Math.floor(Number(indexRaw))
+    const batchIndex = Number.isFinite(parsedBatch) && parsedBatch > 0 ? Math.min(parsedBatch, batchCount - 1) : 0
+    const from = batchIndex * batchSize
+    const media = allMedia.slice(from, from + batchSize)
     if (!media.length) {
       await answer(tg, query?.id, stored.fbProfile ? t(lang, 'fbNoPhotos') : t(lang, 'profileNoPhotos'), true)
       return
     }
+    const range = `${from + 1}-${from + media.length}`
+    const batchNo = batchIndex + 1
 
     await answer(tg, query?.id, t(lang, 'photosSending', { n: media.length }))
     await tg.safeEdit('editMessageText', {
@@ -5588,17 +5767,20 @@ async function handleCallback(
         filename: itemFilename(stored.result, media[0]),
         maxBytes: maxUploadBytes(env),
       })
+      if (sent < media.length) {
+        throw new Error(`only ${sent} of ${media.length} photos were delivered`)
+      }
       const extra =
-        stored.profile?.truncated
+        batchNo === batchCount && stored.profile?.truncated
           ? `\n\n${t(lang, 'photosPartial', {
-              n: sent,
+              n: allMedia.length,
               limit: profileMaxItems(env),
-              posts: stored.profile.posts ?? sent,
+              posts: stored.profile.posts ?? allMedia.length,
             })}`
           : ''
       const sentText = stored.fbProfile
         ? t(lang, 'fbPhotosSent', { n: sent })
-        : t(lang, 'photosSent', { n: sent }) + extra
+        : t(lang, 'photosBatchDone', { no: batchNo, count: batchCount, range, n: sent }) + extra
       await tg.safeEdit('editMessageText', {
         chat_id: chatId,
         message_id: messageId,
@@ -5607,7 +5789,21 @@ async function handleCallback(
         reply_markup: await storedKeyboard(stored, key, lang, env, origin),
       })
     } catch (error) {
-      await reportFailure(tg, chatId, messageId, error, lang, env)
+      if (batchCount > 1) {
+        await tg.safeEdit('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: t(lang, 'photosBatchFailed', {
+            no: batchNo,
+            range,
+            reason: escapeHtml(errorMessage(error).slice(0, 200)),
+          }),
+          parse_mode: 'HTML',
+          reply_markup: await storedKeyboard(stored, key, lang, env, origin),
+        })
+      } else {
+        await reportFailure(tg, chatId, messageId, error, lang, env)
+      }
     }
     return
   }
@@ -5876,12 +6072,28 @@ async function buildProfileKeyboard(
   }
 
   if (view.photoCount) {
-    rows.push([
-      {
-        text: t(lang, 'profilePhotosBtn', { n: view.photoCount }),
-        callback_data: `a|${key}|0`,
-      },
-    ])
+    const size = profileBatchSize(env)
+    if (view.photoCount <= size) {
+      rows.push([
+        {
+          text: t(lang, 'profilePhotosBtn', { n: view.photoCount }),
+          callback_data: `a|${key}|0`,
+        },
+      ])
+    } else {
+      const batches = Math.ceil(view.photoCount / size)
+      let line: InlineButton[] = []
+      for (let i = 0; i < batches; i += 1) {
+        const from = i * size + 1
+        const to = Math.min(view.photoCount, (i + 1) * size)
+        line.push({ text: `📦 ${i + 1}: ${from}-${to}`, callback_data: `a|${key}|${i}` })
+        if (line.length === 2) {
+          rows.push(line)
+          line = []
+        }
+      }
+      if (line.length) rows.push(line)
+    }
   }
 
   if (view.archiveTotal) {
