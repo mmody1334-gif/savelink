@@ -35,6 +35,16 @@ export function profileMaxItems(env: Env): number {
   return Math.min(300, Math.floor(parsed))
 }
 
+/**
+ * Photos sent per button press. Every photo is one download subrequest and
+ * Cloudflare caps a request at 50, so one press must stay well under that.
+ */
+export function profileBatchSize(env: Env): number {
+  const parsed = Number(env.PROFILE_BATCH_SIZE)
+  if (!Number.isFinite(parsed) || parsed <= 0) return 30
+  return Math.min(40, Math.max(10, Math.floor(parsed)))
+}
+
 export function publicBase(env: Env, fallback: string): string {
   const configured = env.PUBLIC_BASE_URL?.trim()
   const base = configured && configured.length > 0 ? configured : fallback
