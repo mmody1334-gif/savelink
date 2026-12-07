@@ -6550,4 +6550,4 @@ async function handleResumeAll(tg: TelegramApi, message: TgMessage, env: Env): P
     parse_mode: 'HTML',
     reply_to_message_id: message.message_id,
   })
-        }
+}
