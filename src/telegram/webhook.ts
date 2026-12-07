@@ -17,7 +17,12 @@ import {
 } from '../active-recordings'
 import { ResolveError, errorMessage } from '../errors'
 import { signFileUrl } from '../files'
-import { resolveInstagramProfile, fetchArchivePage, type InstagramProfileResult } from '../instagram-profile'
+import {
+  resolveInstagramProfile,
+  fetchArchivePage,
+  fetchLatestPost,
+  type InstagramProfileResult,
+} from '../instagram-profile'
 import { instagramApi } from '../instagram-public'
 import { instagramSidecar } from '../instagram-sidecar'
 import {
@@ -4969,6 +4974,65 @@ async function sendDirectFacebookHighlight(
   await showFacebookHighlights(tg, chatId, messageId, [highlightId], lang, env)
 }
 
+/**
+ * "Latest post" button on an Instagram profile card: resolves the newest post
+ * by timestamp (never the pinned one leading the grid), then hands the post
+ * URL to the normal link pipeline so the user gets the usual quality buttons.
+ */
+async function handleLatestPost(
+  tg: TelegramApi,
+  query: any,
+  chatId: number | string,
+  messageId: number,
+  stored: StoredMedia,
+  lang: Lang,
+  env: Env,
+  store: Store,
+  origin: string,
+): Promise<void> {
+  const username = stored.profile?.username
+  if (!username) {
+    await answer(tg, query?.id, t(lang, 'expired'), true)
+    return
+  }
+
+  await answer(tg, query?.id, t(lang, 'latestPostFetching'))
+  const status = await tg.call<{ message_id: number }>('sendMessage', {
+    chat_id: chatId,
+    text: t(lang, 'latestPostFetching'),
+    parse_mode: 'HTML',
+    reply_to_message_id: messageId,
+  })
+
+  try {
+    const latest = await fetchLatestPost(username, env)
+    const result = await resolveMedia({ url: latest.url, mode: 'video', quality: 'max' }, env, store)
+    const items = trimForTelegram(result.items)
+    if (!items.length) throw new ResolveError('empty_result', 'No downloadable media found in this link.')
+
+    const postKey = shortKey()
+    const postStored: StoredMedia = { result, items, lang }
+    await store.put(`m:${postKey}`, JSON.stringify(postStored), 3600)
+
+    await tg.safeEdit('editMessageText', {
+      chat_id: chatId,
+      message_id: status.message_id,
+      text: summary(result, lang),
+      parse_mode: 'HTML',
+      reply_markup: await buildKeyboard(result, items, postKey, lang, env, origin),
+      disable_web_page_preview: true,
+    })
+  } catch (error) {
+    await tg.safeEdit('editMessageText', {
+      chat_id: chatId,
+      message_id: status.message_id,
+      text: t(lang, 'latestPostFailed', { reason: escapeHtml(errorMessage(error).slice(0, 320)) }),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    })
+  }
+}
+
 async function handleArchive(
   tg: TelegramApi,
   query: any,
@@ -5655,6 +5719,11 @@ async function handleCallback(
 
   const item = stored.items[Number(indexRaw)]
 
+  if (tag === 'L') {
+    await handleLatestPost(tg, query, chatId, messageId, stored, lang, env, store, origin)
+    return
+  }
+
   if (tag === 'A') {
     await handleArchive(tg, query, chatId, messageId, key, stored, lang, env, store, origin)
     return
@@ -6071,6 +6140,14 @@ async function buildProfileKeyboard(
     ])
   }
 
+  // The grid leads with pinned posts, so this picks by post date, not position.
+  rows.push([
+    {
+      text: t(lang, 'profileLatestBtn'),
+      callback_data: `L|${key}|0`,
+    },
+  ])
+
   if (view.photoCount) {
     const size = profileBatchSize(env)
     if (view.photoCount <= size) {
@@ -6473,4 +6550,4 @@ async function handleResumeAll(tg: TelegramApi, message: TgMessage, env: Env): P
     parse_mode: 'HTML',
     reply_to_message_id: message.message_id,
   })
-}
+        }
