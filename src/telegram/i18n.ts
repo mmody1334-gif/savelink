@@ -147,6 +147,18 @@ const strings = {
     ar: '📚 كل المنشورات ({n})',
     en: '📚 All posts ({n})',
   },
+  profileLatestBtn: {
+    ar: '🆕 أحدث منشور',
+    en: '🆕 Latest post',
+  },
+  latestPostFetching: {
+    ar: '⏳ جاري جلب أحدث منشور…',
+    en: '⏳ Fetching the latest post…',
+  },
+  latestPostFailed: {
+    ar: '❌ تعذّر جلب أحدث منشور.\n<code>{reason}</code>',
+    en: '❌ Could not fetch the latest post.\n<code>{reason}</code>',
+  },
   archiveSending: {
     ar: '⏳ جاري جلب المنشورات من الأرشيف…',
     en: '⏳ Fetching posts from the archive…',
