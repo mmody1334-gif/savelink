@@ -65,6 +65,10 @@ export interface InstagramProfileInfo {
   /** signed CDN preview URLs (full resolution), aligned with recentShortcodes */
   recentDisplayUrls: string[]
   videoFlags: boolean[]
+  /** post timestamps (seconds, 0 = unknown), aligned with recentShortcodes */
+  recentTakenAts: number[]
+  /** pinned-on-profile flags, aligned with recentShortcodes */
+  recentPinned: boolean[]
 }
 
 export interface InstagramProfileResult {
@@ -157,6 +161,7 @@ export async function fetchProfileEmbed(username: string): Promise<InstagramProf
   }
 
   const posts = parseEmbedPosts(decoded)
+  const timeline = new Map(parseEmbedTimeline(decoded).map((entry) => [entry.shortcode, entry]))
 
   // Lenient fallback: some embed variants render posts without shortcode keys.
   // The display URLs alone are still usable photos, kept in the same order.
@@ -184,6 +189,8 @@ export async function fetchProfileEmbed(username: string): Promise<InstagramProf
     recentShortcodes: posts.map((post) => post.shortcode),
     recentDisplayUrls: posts.map((post) => post.displayUrl ?? ''),
     videoFlags: posts.map((post) => post.isVideo),
+    recentTakenAts: posts.map((post) => timeline.get(post.shortcode)?.takenAt ?? 0),
+    recentPinned: posts.map((post) => timeline.get(post.shortcode)?.pinned ?? false),
   }
 }
 
@@ -211,6 +218,40 @@ function parseEmbedPosts(decoded: string): EmbedPost[] {
   return posts
 }
 
+interface EmbedTimelineEntry {
+  shortcode: string
+  takenAt: number
+  pinned: boolean
+}
+
+/**
+ * Top-level posts in the embed live under "shortcode_media" nodes; carousel
+ * children repeat "shortcode" inside edge_sidecar_to_children, so a plain
+ * shortcode split cannot tell a post from its own children. Splitting on the
+ * node key keeps taken_at_timestamp and pinned_for_users attached to the post
+ * they describe. Pinned posts lead the profile grid but carry old timestamps,
+ * which is why "latest post" must compare timestamps, never positions.
+ */
+function parseEmbedTimeline(decoded: string): EmbedTimelineEntry[] {
+  let segments = decoded.split(/"shortcode_media":\{/)
+  if (segments.length < 2) segments = decoded.split(/"node":\{/)
+  const entries: EmbedTimelineEntry[] = []
+  const seen = new Set<string>()
+  for (let index = 1; index < segments.length; index += 1) {
+    const segment = segments[index]
+    const shortcode = segment.match(/"shortcode":"([A-Za-z0-9_-]{5,})"/)?.[1]
+    if (!shortcode || seen.has(shortcode)) continue
+    seen.add(shortcode)
+    const pinnedRaw = segment.match(/"pinned_for_users":(\[[^\]]*\])/)?.[1]
+    entries.push({
+      shortcode,
+      takenAt: toNumber(segment.match(/"taken_at_timestamp":(\d+)/)?.[1]) ?? 0,
+      pinned: Boolean(pinnedRaw && pinnedRaw !== '[]'),
+    })
+  }
+  return entries
+}
+
 /**
  * Base profile info from a logged-in session (GraphQL, then web_profile_info).
  * Used both to upgrade embed info and as the fallback when the embed page
@@ -231,6 +272,8 @@ export async function fetchProfileWithCookie(
     recentShortcodes: [],
     recentDisplayUrls: [],
     videoFlags: [],
+    recentTakenAts: [],
+    recentPinned: [],
   }
 
   // 1. Modern Web GraphQL: PolarisProfilePageContentQuery
@@ -306,6 +349,18 @@ export async function fetchProfileWithCookie(
   const shortcodes: string[] = nodes.map((node: any) => node.shortcode).filter(Boolean)
   const displayUrls: string[] = nodes.map((node: any) => node.display_url ?? '')
   const videoFlags: boolean[] = nodes.map((node: any) => Boolean(node.is_video))
+  const pinnedIds = new Set<string>(
+    (Array.isArray(user.pinned_posts_info) ? user.pinned_posts_info : [])
+      .map((entry: any) => String(entry?.id ?? ''))
+      .filter(Boolean),
+  )
+  const takenAts: number[] = nodes.map((node: any) => {
+    const raw = Number(node.taken_at_timestamp ?? node.taken_at ?? 0)
+    return Number.isFinite(raw) ? raw : 0
+  })
+  const pinnedFlags: boolean[] = nodes.map(
+    (node: any) => pinnedIds.has(String(node.id ?? '')) || Boolean(node.pinned_for_users?.length),
+  )
   const aligned =
     shortcodes.length > 0 && displayUrls.length === shortcodes.length && videoFlags.length === shortcodes.length
 
@@ -321,6 +376,8 @@ export async function fetchProfileWithCookie(
     recentShortcodes: aligned ? shortcodes : [],
     recentDisplayUrls: aligned ? displayUrls : [],
     videoFlags: aligned ? videoFlags : [],
+    recentTakenAts: aligned ? takenAts : [],
+    recentPinned: aligned ? pinnedFlags : [],
   }
 }
 
@@ -344,6 +401,8 @@ export async function upgradeProfileWithCookie(
       recentShortcodes: fresh.recentShortcodes.length ? fresh.recentShortcodes : info.recentShortcodes,
       recentDisplayUrls: fresh.recentDisplayUrls.length ? fresh.recentDisplayUrls : info.recentDisplayUrls,
       videoFlags: fresh.videoFlags.length ? fresh.videoFlags : info.videoFlags,
+      recentTakenAts: fresh.recentTakenAts.length ? fresh.recentTakenAts : info.recentTakenAts,
+      recentPinned: fresh.recentPinned.length ? fresh.recentPinned : info.recentPinned,
     }
   } catch {
     return info
@@ -717,6 +776,8 @@ export async function resolveInstagramProfile(options: ProfileOptions): Promise<
         recentShortcodes: [],
         recentDisplayUrls: [],
         videoFlags: [],
+        recentTakenAts: [],
+        recentPinned: [],
       }
     } catch (error) {
       failures.push(`hosted API: ${errorMessage(error)}`)
@@ -826,6 +887,78 @@ export async function resolveInstagramProfile(options: ProfileOptions): Promise<
     videoCount,
     truncated: Boolean(info.posts && info.posts > info.recentShortcodes.length),
   }
+}
+
+export interface LatestPost {
+  shortcode: string
+  url: string
+  takenAt?: number
+  /** true when no source carried timestamps and grid order (minus pinned) decided */
+  guessed: boolean
+}
+
+/**
+ * The newest post on a profile. The grid leads with pinned posts, so "first"
+ * is not "newest": every timeline source is merged and the highest taken_at
+ * wins. Grid order (skipping pinned posts) is only a fallback when no source
+ * carries timestamps.
+ */
+export async function fetchLatestPost(username: string, env: Env): Promise<LatestPost> {
+  const takenAtByCode = new Map<string, number>()
+  const pinnedByCode = new Map<string, boolean>()
+  const order: string[] = []
+  const addAll = (codes: string[], takenAts: number[], pinned: boolean[]) => {
+    codes.forEach((code, index) => {
+      if (!code) return
+      if (!takenAtByCode.has(code)) {
+        order.push(code)
+        takenAtByCode.set(code, 0)
+        pinnedByCode.set(code, false)
+      }
+      const takenAt = takenAts[index] ?? 0
+      if (takenAt > (takenAtByCode.get(code) ?? 0)) takenAtByCode.set(code, takenAt)
+      if (pinned[index]) pinnedByCode.set(code, true)
+    })
+  }
+
+  const failures: string[] = []
+  try {
+    const embed = await fetchProfileEmbed(username)
+    addAll(embed.recentShortcodes, embed.recentTakenAts, embed.recentPinned)
+  } catch (error) {
+    failures.push(`embed page: ${errorMessage(error)}`)
+  }
+  if (env.IG_COOKIE) {
+    try {
+      const session = await fetchProfileWithCookie(username, env)
+      addAll(session.recentShortcodes, session.recentTakenAts, session.recentPinned)
+    } catch (error) {
+      failures.push(`session: ${errorMessage(error)}`)
+    }
+  }
+
+  if (!order.length) {
+    throw new EngineError(
+      `No recent posts are visible for @${username} (${failures.join('; ') || 'no source answered'}).`,
+      'instagram-profile',
+      false,
+    )
+  }
+
+  let best: string | undefined
+  let bestTakenAt = 0
+  for (const code of order) {
+    const takenAt = takenAtByCode.get(code) ?? 0
+    if (takenAt > bestTakenAt) {
+      best = code
+      bestTakenAt = takenAt
+    }
+  }
+  if (!best) {
+    const unpinned = order.find((code) => !pinnedByCode.get(code)) ?? order[0]
+    return { shortcode: unpinned, url: `https://www.instagram.com/p/${unpinned}/`, guessed: true }
+  }
+  return { shortcode: best, url: `https://www.instagram.com/p/${best}/`, takenAt: bestTakenAt, guessed: false }
 }
 
 export function profileSummaryTitle(info: InstagramProfileInfo): string {
